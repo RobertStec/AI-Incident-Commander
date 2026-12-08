@@ -8,6 +8,9 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Annotated, Literal, NotRequired, TypedDict
 
+from ai_incident_commander.application.evidence_collection import (
+    IncidentSnapshot as IncidentSnapshot,
+)
 from ai_incident_commander.domain.evidence import Evidence, EvidenceMetadataValue
 from ai_incident_commander.domain.hypothesis import Hypothesis
 from ai_incident_commander.domain.incident import Incident
@@ -85,21 +88,6 @@ def create_investigation_plan(
     return InvestigationPlanSnapshot(sources=list(sources), rationale=rationale)
 
 
-class IncidentSnapshot(TypedDict):
-    """Serialized incident information, not a mutable domain aggregate."""
-
-    incident_id: str
-    title: str
-    description: str
-    status: str
-    severity: str
-    affected_services: list[str]
-    detected_at: str | None
-    created_at: str
-    updated_at: str
-    resolved_at: str | None
-
-
 class EvidenceSnapshot(TypedDict):
     """JSON-compatible evidence with its source and provenance preserved."""
 
@@ -115,6 +103,41 @@ class EvidenceSnapshot(TypedDict):
     artifact_reference: str | None
     content_hash: str | None
     metadata: dict[str, EvidenceMetadataValue]
+
+
+class LogQueryPlanSnapshot(TypedDict):
+    """Serialized query plan with explicit time boundaries."""
+
+    services: list[str]
+    start: str
+    end: str
+    limit_per_service: int
+
+
+class ServiceLogCoverageSnapshot(TypedDict):
+    """Serialized coverage of one successfully queried service."""
+
+    service_name: str
+    collected_at: str
+    entry_count: int
+    limit_reached: bool
+
+
+class LogCollectionCoverageSnapshot(TypedDict):
+    """Serialized coverage of a complete successful collection."""
+
+    incident_id: str
+    collection_id: str
+    plan: LogQueryPlanSnapshot
+    service_results: list[ServiceLogCoverageSnapshot]
+
+
+class LogCollectionRecordSnapshot(TypedDict):
+    """Versioned report referencing evidence in the shared evidence channel."""
+
+    schema_version: Literal[1]
+    coverage: LogCollectionCoverageSnapshot
+    evidence_ids: list[str]
 
 
 class HypothesisSnapshot(TypedDict):
@@ -167,6 +190,9 @@ class InvestigatorState(TypedDict):
     workflow_phase: WorkflowPhase
     investigation_plan: InvestigationPlanSnapshot | None
     evidence: Annotated[list[EvidenceSnapshot], merge_evidence]
+    # Absent for legacy checkpoints and runs without a successful log report.
+    # The log collector node is the sole writer; evidence is stored separately.
+    log_collection: NotRequired[LogCollectionRecordSnapshot]
 
 
 class IncidentState(InvestigatorState):

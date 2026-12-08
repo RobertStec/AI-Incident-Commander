@@ -2,16 +2,43 @@
 
 import asyncio
 import json
+import ssl
 from copy import deepcopy
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID
 
 import pytest
 from langgraph.types import RetryPolicy
+from mcp.client.auth.exceptions import OAuthFlowError
 
+from ai_incident_commander.application.log_collection_coverage import (
+    LogCollectionCoverage,
+    ServiceLogCoverage,
+)
+from ai_incident_commander.application.log_collection_result import (
+    LogCollectionResult,
+    LogEvidenceCollector,
+)
+from ai_incident_commander.application.log_query_policy import LogQueryPolicy
+from ai_incident_commander.application.observability_evidence_mapper import map_logs_to_evidence
+from ai_incident_commander.application.observability_mcp_contract import (
+    InvalidObservabilityMcpResponseError,
+    LogsSearchResult,
+    SanitizedLogEntry,
+)
 from ai_incident_commander.domain.evidence import Evidence, EvidenceType
 from ai_incident_commander.domain.incident import Incident
+from ai_incident_commander.infrastructure.observability_mcp_client import (
+    OutboundRequestSecurityError,
+)
+from ai_incident_commander.infrastructure.observability_mcp_log_collector import (
+    ObservabilityMcpCapacityError,
+    ObservabilityMcpDeadlineError,
+    ObservabilityMcpToolError,
+)
+from ai_incident_commander.observability_bootstrap import ObservabilityRuntimeLifecycleError
 from ai_incident_commander.orchestration.incident_state import (
     EvidenceSnapshotConflictError,
     IncidentSnapshot,
@@ -27,6 +54,11 @@ from ai_incident_commander.orchestration.investigator_graph import (
     InvestigationPlanner,
     TransientEvidenceCollectionError,
     build_investigator_graph,
+)
+from ai_incident_commander.orchestration.log_collection_snapshot import (
+    InvalidLogCollectionSnapshotError,
+    restore_log_collection_record,
+    snapshot_log_collection_record,
 )
 
 _INCIDENT_ID = UUID(int=100)
@@ -98,7 +130,8 @@ def _run(
             collect_metrics=metrics,
             investigation_planner=planner,
         )
-    return asyncio.run(graph.ainvoke(_state() if state is None else state))
+    result = asyncio.run(graph.ainvoke(_state() if state is None else state))
+    return cast(InvestigatorState, result)
 
 
 def test_subgraph_default_planner_collects_both_without_coordinator_fields() -> None:
@@ -179,7 +212,8 @@ def test_selected_collectors_really_run_concurrently() -> None:
             return [_observation(2, evidence_type=EvidenceType.METRIC)]
 
         graph = build_investigator_graph(collect_logs=logs, collect_metrics=metrics)
-        return await asyncio.wait_for(graph.ainvoke(_state()), timeout=5)
+        result = await asyncio.wait_for(graph.ainvoke(_state()), timeout=5)
+        return cast(InvestigatorState, result)
 
     result = asyncio.run(scenario())
     assert result["workflow_phase"] == "analyzing"
@@ -424,3 +458,525 @@ def test_planner_is_not_retried_even_when_raising_transient_collector_error() ->
         asyncio.run(graph.ainvoke(_state()))
 
     assert attempts == 1
+
+
+_STRUCTURED_POLICY = LogQueryPolicy(limit_per_service=2)
+_COLLECTION_ID = UUID(int=500)
+
+
+def _structured_state() -> InvestigatorState:
+    state = _state()
+    state["incident"]["affected_services"] = ["checkout", "payments"]
+    return state
+
+
+def _structured_result(
+    incident: IncidentSnapshot,
+    *,
+    count: int = 2,
+    policy: LogQueryPolicy = _STRUCTURED_POLICY,
+    incident_id: UUID = _INCIDENT_ID,
+) -> LogCollectionResult:
+    plan = policy.plan_for(incident)
+    observed_at = plan.window.end - timedelta(seconds=1)
+    timestamp_ns = int(observed_at.timestamp()) * 1_000_000_000
+    evidence: list[Evidence] = []
+    reports: list[ServiceLogCoverage] = []
+    for index, service in enumerate(plan.services):
+        entry_count = count if index == 0 else 0
+        logs = LogsSearchResult(
+            service_name=service,
+            start=plan.window.start,
+            end=plan.window.end,
+            entries=[
+                SanitizedLogEntry(timestamp_ns=timestamp_ns, line="HTTP 500")
+                for _ in range(entry_count)
+            ],
+            limit_reached=entry_count == plan.limit_per_service,
+        )
+        collected_at = plan.window.end + timedelta(seconds=index + 1)
+        evidence.extend(
+            map_logs_to_evidence(
+                logs,
+                incident_id=incident_id,
+                collection_id=_COLLECTION_ID,
+                collected_at=collected_at,
+            )
+        )
+        reports.append(
+            ServiceLogCoverage(
+                service_name=service,
+                collected_at=collected_at,
+                entry_count=entry_count,
+                limit_reached=logs.limit_reached,
+            )
+        )
+    return LogCollectionResult(
+        evidence=tuple(evidence),
+        coverage=LogCollectionCoverage(
+            incident_id=incident_id,
+            collection_id=_COLLECTION_ID,
+            plan=plan,
+            service_results=tuple(reports),
+        ),
+    )
+
+
+def _result_collector(result: LogCollectionResult) -> LogEvidenceCollector:
+    async def collect(_incident: IncidentSnapshot) -> LogCollectionResult:
+        return result
+
+    return collect
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_structured_logs_publish_evidence_and_coverage(count: int) -> None:
+    state = _structured_state()
+    original = deepcopy(state)
+    collected = _structured_result(state["incident"], count=count)
+    metric = _observation(10, evidence_type=EvidenceType.METRIC)
+    graph = build_investigator_graph(
+        collect_log_result=_result_collector(collected),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(metric),
+    )
+    result = asyncio.run(graph.ainvoke(state))
+
+    assert result["workflow_phase"] == "analyzing"
+    assert result["log_collection"] == snapshot_log_collection_record(collected)
+    assert len(result["evidence"]) == count + 1
+    assert snapshot_evidence(metric) in result["evidence"]
+    assert (
+        restore_log_collection_record(
+            result["log_collection"],
+            result["evidence"],
+            expected_incident_id=_INCIDENT_ID,
+        )
+        == collected
+    )
+    assert json.loads(json.dumps(result, allow_nan=False)) == result
+    assert state == original
+
+
+def test_structured_logs_only_run_when_selected() -> None:
+    state = _state()  # No affected services: logs would fail policy validation.
+
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        raise AssertionError("Logs were not selected.")
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(_observation(2, evidence_type=EvidenceType.METRIC)),
+        investigation_planner=_planner("metrics"),
+    )
+    result = asyncio.run(graph.ainvoke(state))
+    assert "log_collection" not in result
+    assert result["workflow_phase"] == "analyzing"
+
+
+def test_structured_logs_and_metrics_run_concurrently() -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"])
+
+    async def scenario() -> InvestigatorState:
+        logs_started = asyncio.Event()
+        metrics_started = asyncio.Event()
+
+        async def logs(incident: IncidentSnapshot) -> LogCollectionResult:
+            incident["affected_services"].clear()
+            logs_started.set()
+            await metrics_started.wait()
+            return collected
+
+        async def metrics(_incident: IncidentSnapshot) -> list[Evidence]:
+            metrics_started.set()
+            await logs_started.wait()
+            return [_observation(2, evidence_type=EvidenceType.METRIC)]
+
+        graph = build_investigator_graph(
+            collect_log_result=logs,
+            log_query_policy=_STRUCTURED_POLICY,
+            collect_metrics=metrics,
+        )
+        result = await asyncio.wait_for(graph.ainvoke(state), timeout=5)
+        return cast(InvestigatorState, result)
+
+    result = asyncio.run(scenario())
+    assert result["incident"]["affected_services"] == ["checkout", "payments"]
+    assert state["incident"]["affected_services"] == ["checkout", "payments"]
+    assert result["log_collection"] == snapshot_log_collection_record(collected)
+    assert result["workflow_phase"] == "analyzing"
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_structured_logs_reject_foreign_incident(count: int) -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"], count=count, incident_id=UUID(int=999))
+    graph = build_investigator_graph(
+        collect_log_result=_result_collector(collected),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+    )
+    with pytest.raises(EvidenceIncidentMismatchError, match="different incident"):
+        asyncio.run(graph.ainvoke(state))
+
+
+@pytest.mark.parametrize("mismatch", ["services", "window", "limit"])
+def test_structured_logs_reject_unexpected_query_plan(mismatch: str) -> None:
+    state = _structured_state()
+    incident = deepcopy(state["incident"])
+    policy = _STRUCTURED_POLICY
+    if mismatch == "services":
+        incident["affected_services"] = ["checkout"]
+    elif mismatch == "window":
+        policy = LogQueryPolicy(lookback=timedelta(minutes=30), limit_per_service=2)
+    else:
+        policy = LogQueryPolicy(limit_per_service=3)
+    collected = _structured_result(incident, count=0, policy=policy)
+    graph = build_investigator_graph(
+        collect_log_result=_result_collector(collected),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+    )
+    with pytest.raises(ValueError, match="trusted query plan"):
+        asyncio.run(graph.ainvoke(state))
+
+
+def test_structured_logs_validate_query_before_calling_collector() -> None:
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        raise AssertionError("Invalid query must not reach collector.")
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+    )
+    with pytest.raises(ValueError, match="at least one affected service"):
+        asyncio.run(graph.ainvoke(_state()))
+
+
+def test_structured_logs_reject_invalid_identity_before_publishing() -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"], count=1)
+    (item,) = collected.evidence
+    tampered = replace(collected, evidence=(replace(item, summary="HTTP 200"),))
+    graph = build_investigator_graph(
+        collect_log_result=_result_collector(tampered),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+    )
+
+    async def scenario() -> None:
+        with pytest.raises(InvalidLogCollectionSnapshotError):
+            async for update in graph.astream(state, stream_mode="updates"):
+                assert "collect_logs" not in update
+                assert "aggregate_evidence" not in update
+
+    asyncio.run(scenario())
+
+
+def test_structured_logs_reject_legacy_result_instead_of_downgrading() -> None:
+    graph = build_investigator_graph(
+        collect_log_result=cast(LogEvidenceCollector, _collector()),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+    )
+    with pytest.raises(ValueError, match="Invalid structured log collection result"):
+        asyncio.run(graph.ainvoke(_structured_state()))
+
+
+def test_structured_aggregation_rejects_unreferenced_same_collection_evidence() -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"], count=1)
+    (item,) = collected.evidence
+    unreferenced = replace(item, evidence_id=UUID(int=999))
+    graph = build_investigator_graph(
+        collect_log_result=_result_collector(collected),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(unreferenced),
+    )
+    with pytest.raises(InvalidLogCollectionSnapshotError):
+        asyncio.run(graph.ainvoke(state))
+
+
+def test_new_investigation_rejects_preexisting_log_report() -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"], count=0)
+    state["log_collection"] = snapshot_log_collection_record(collected)
+
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        raise AssertionError("Stale report must be rejected before collection.")
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+    )
+    with pytest.raises(ValueError, match="report must be unset"):
+        asyncio.run(graph.ainvoke(state))
+
+
+@pytest.mark.parametrize("legacy,structured", [(False, False), (True, True)])
+def test_builder_requires_exactly_one_log_collector(legacy: bool, structured: bool) -> None:
+    state = _structured_state()
+    with pytest.raises(ValueError, match="Exactly one log collector"):
+        build_investigator_graph(
+            collect_logs=_collector() if legacy else None,
+            collect_log_result=(
+                _result_collector(_structured_result(state["incident"])) if structured else None
+            ),
+            log_query_policy=_STRUCTURED_POLICY if structured else None,
+            collect_metrics=_collector(),
+        )
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_builder_requires_policy_only_for_structured_collector(structured: bool) -> None:
+    state = _structured_state()
+    with pytest.raises(ValueError, match="explicit query policy"):
+        build_investigator_graph(
+            collect_logs=None if structured else _collector(),
+            collect_log_result=(
+                _result_collector(_structured_result(state["incident"])) if structured else None
+            ),
+            log_query_policy=None if structured else _STRUCTURED_POLICY,
+            collect_metrics=_collector(),
+        )
+
+
+def test_structured_logs_only_publish_report_without_metrics() -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"], count=1)
+
+    async def metrics(_incident: IncidentSnapshot) -> list[Evidence]:
+        raise AssertionError("Metrics were not selected.")
+
+    graph = build_investigator_graph(
+        collect_log_result=_result_collector(collected),
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=metrics,
+        investigation_planner=_planner("logs"),
+    )
+    result = asyncio.run(graph.ainvoke(state))
+    assert result["workflow_phase"] == "analyzing"
+    assert result["log_collection"] == snapshot_log_collection_record(collected)
+    assert result["evidence"] == [snapshot_evidence(collected.evidence[0])]
+
+
+def _broad_caller_retry_policy() -> RetryPolicy:
+    """A deliberately permissive test policy must never control structured logs."""
+    return RetryPolicy(
+        max_attempts=5,
+        initial_interval=0.001,
+        max_interval=0.01,
+        backoff_factor=2.0,
+        jitter=False,
+        retry_on=Exception,
+    )
+
+
+def test_structured_logs_retry_transient_failure_without_repeating_metrics() -> None:
+    state = _structured_state()
+    original = deepcopy(state)
+    collected = _structured_result(state["incident"], count=1)
+    metric = _observation(10, evidence_type=EvidenceType.METRIC)
+    attempts = {"logs": 0, "metrics": 0, "planner": 0}
+
+    async def logs(incident: IncidentSnapshot) -> LogCollectionResult:
+        attempts["logs"] += 1
+        assert incident == original["incident"]
+        incident["affected_services"].clear()
+        if attempts["logs"] < 3:
+            raise TransientEvidenceCollectionError("Synthetic transient failure.")
+        return collected
+
+    async def metrics(_incident: IncidentSnapshot) -> list[Evidence]:
+        attempts["metrics"] += 1
+        return [metric]
+
+    async def planner(_incident: IncidentSnapshot) -> InvestigationPlanSnapshot:
+        attempts["planner"] += 1
+        return InvestigationPlanSnapshot(sources=["logs", "metrics"], rationale="Check signals.")
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=metrics,
+        investigation_planner=planner,
+    )
+    result = asyncio.run(graph.ainvoke(state))
+
+    assert attempts == {"logs": 3, "metrics": 1, "planner": 1}
+    assert state == original
+    assert result["workflow_phase"] == "analyzing"
+    assert result["log_collection"] == snapshot_log_collection_record(collected)
+    assert len(result["evidence"]) == 2
+    assert snapshot_evidence(metric) in result["evidence"]
+    assert (
+        restore_log_collection_record(
+            result["log_collection"], result["evidence"], expected_incident_id=_INCIDENT_ID
+        )
+        == collected
+    )
+
+
+@pytest.mark.parametrize("broad_caller_policy", [False, True])
+def test_structured_logs_stop_after_three_attempts(broad_caller_policy: bool) -> None:
+    attempts = 0
+
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        nonlocal attempts
+        attempts += 1
+        raise TransientEvidenceCollectionError("Synthetic persistent transient failure.")
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+        collector_retry_policy=_broad_caller_retry_policy() if broad_caller_policy else None,
+    )
+
+    async def scenario() -> None:
+        with pytest.raises(TransientEvidenceCollectionError, match="persistent transient"):
+            async for update in graph.astream(_structured_state(), stream_mode="updates"):
+                assert "collect_logs" not in update
+                assert "aggregate_evidence" not in update
+
+    asyncio.run(scenario())
+    assert attempts == 3
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        ObservabilityMcpToolError,
+        ObservabilityMcpCapacityError,
+        ObservabilityMcpDeadlineError,
+        ObservabilityRuntimeLifecycleError,
+        OutboundRequestSecurityError,
+        InvalidObservabilityMcpResponseError,
+        InvalidLogCollectionSnapshotError,
+        OAuthFlowError,
+        ssl.SSLError,
+        TimeoutError,
+        ValueError,
+        RuntimeError,
+    ],
+)
+def test_structured_logs_never_retry_unclassified_failures(
+    error_type: type[Exception],
+) -> None:
+    attempts = 0
+
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        nonlocal attempts
+        attempts += 1
+        raise error_type("Synthetic non-retryable failure.")
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+        collector_retry_policy=_broad_caller_retry_policy(),
+    )
+    with pytest.raises(error_type) as exc_info:
+        asyncio.run(graph.ainvoke(_structured_state()))
+
+    assert type(exc_info.value) is error_type
+    assert attempts == 1
+
+
+def test_structured_logs_do_not_retry_result_validation_failure() -> None:
+    state = _structured_state()
+    wrong_policy = LogQueryPolicy(limit_per_service=3)
+    collected = _structured_result(state["incident"], count=0, policy=wrong_policy)
+    attempts = 0
+
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        nonlocal attempts
+        attempts += 1
+        return collected
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=_collector(),
+        investigation_planner=_planner("logs"),
+        collector_retry_policy=_broad_caller_retry_policy(),
+    )
+    with pytest.raises(ValueError, match="trusted query plan"):
+        asyncio.run(graph.ainvoke(state))
+
+    assert attempts == 1
+
+
+def test_structured_mode_keeps_caller_retry_policy_for_metrics() -> None:
+    state = _structured_state()
+    collected = _structured_result(state["incident"], count=1)
+    attempts = {"logs": 0, "metrics": 0}
+
+    async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+        attempts["logs"] += 1
+        return collected
+
+    async def metrics(_incident: IncidentSnapshot) -> list[Evidence]:
+        attempts["metrics"] += 1
+        if attempts["metrics"] == 1:
+            raise TransientEvidenceCollectionError("Synthetic transient metrics failure.")
+        return []
+
+    graph = build_investigator_graph(
+        collect_log_result=logs,
+        log_query_policy=_STRUCTURED_POLICY,
+        collect_metrics=metrics,
+        collector_retry_policy=_retry_transient_reads(),
+    )
+    result = asyncio.run(graph.ainvoke(state))
+
+    assert attempts == {"logs": 1, "metrics": 2}
+    assert result["workflow_phase"] == "analyzing"
+    assert result["log_collection"] == snapshot_log_collection_record(collected)
+
+
+def test_structured_logs_propagate_task_cancellation_without_retry() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        closed = asyncio.Event()
+        blocked = asyncio.Event()
+        attempts = 0
+
+        async def logs(_incident: IncidentSnapshot) -> LogCollectionResult:
+            nonlocal attempts
+            attempts += 1
+            started.set()
+            try:
+                await blocked.wait()
+                raise AssertionError("Unexpected collection completion.")
+            finally:
+                closed.set()
+
+        graph = build_investigator_graph(
+            collect_log_result=logs,
+            log_query_policy=_STRUCTURED_POLICY,
+            collect_metrics=_collector(),
+            investigation_planner=_planner("logs"),
+            collector_retry_policy=_broad_caller_retry_policy(),
+        )
+        task = asyncio.create_task(graph.ainvoke(_structured_state()))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+        assert closed.is_set()
+        assert attempts == 1
+
+    asyncio.run(scenario())

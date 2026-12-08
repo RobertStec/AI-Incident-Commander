@@ -13,10 +13,12 @@ from ai_incident_commander.domain.hypothesis import Hypothesis
 from ai_incident_commander.domain.incident import Incident, IncidentSeverity
 from ai_incident_commander.orchestration.incident_state import (
     AnalysisReviewOutcome,
+    EvidenceSnapshot,
     EvidenceSnapshotConflictError,
     IncidentState,
     InvestigationSource,
     InvestigatorState,
+    LogCollectionRecordSnapshot,
     create_analysis_review,
     create_investigation_plan,
     initial_incident_state,
@@ -85,6 +87,7 @@ def test_initial_state_preserves_incident_and_starts_without_findings() -> None:
     assert state["evidence"] == []
     assert state["hypotheses"] == []
     assert state["analysis_review"] is None
+    assert "log_collection" not in state
 
 
 def test_incident_snapshot_preserves_timestamps_and_optional_fields() -> None:
@@ -294,7 +297,7 @@ def test_evidence_reducer_does_not_mutate_inputs() -> None:
 
 
 def test_empty_reducer_returns_a_distinct_list() -> None:
-    existing = []
+    existing: list[EvidenceSnapshot] = []
     result = merge_evidence(existing, [])
     assert result == []
     assert result is not existing
@@ -317,8 +320,10 @@ def test_investigator_state_has_only_diagnostic_channels() -> None:
         "workflow_phase",
         "investigation_plan",
         "evidence",
+        "log_collection",
     }
-    assert InvestigatorState.__required_keys__ == frozenset(hints)
+    assert InvestigatorState.__required_keys__ == frozenset(set(hints) - {"log_collection"})
+    assert InvestigatorState.__optional_keys__ == frozenset({"log_collection"})
     assert "hypotheses" not in hints
     assert "analysis_review" not in hints
 
@@ -328,8 +333,8 @@ def test_incident_state_extends_investigator_channels_without_redefinition() -> 
     incident_hints = get_type_hints(IncidentState, include_extras=True)
 
     assert set(incident_hints) == {*investigator_hints, "hypotheses", "analysis_review"}
-    assert IncidentState.__required_keys__ == frozenset({*investigator_hints, "hypotheses"})
-    assert IncidentState.__optional_keys__ == frozenset({"analysis_review"})
+    assert IncidentState.__required_keys__ == (InvestigatorState.__required_keys__ | {"hypotheses"})
+    assert IncidentState.__optional_keys__ == frozenset({"analysis_review", "log_collection"})
     assert get_origin(incident_hints["analysis_review"]) is NotRequired
     assert get_origin(incident_hints["investigation_plan"]) is not Annotated
     for field, annotation in investigator_hints.items():
@@ -366,3 +371,43 @@ def test_investigator_projection_is_json_safe_and_does_not_expose_hypotheses() -
     assert json.loads(json.dumps(diagnostic, allow_nan=False)) == diagnostic
     diagnostic["evidence"][0]["metadata"]["error_rate"] = 0.5
     assert parent["evidence"][0]["metadata"]["error_rate"] == 0.15
+
+
+def test_log_collection_channel_is_optional_and_single_writer() -> None:
+    hints = get_type_hints(InvestigatorState, include_extras=True)
+    annotation = hints["log_collection"]
+
+    assert get_origin(annotation) is NotRequired
+    assert get_args(annotation) == (LogCollectionRecordSnapshot,)
+
+
+def test_state_distinguishes_unrecorded_and_successful_empty_log_collection() -> None:
+    state = initial_incident_state(_incident())
+    assert state.get("log_collection") is None
+
+    state["log_collection"] = LogCollectionRecordSnapshot(
+        schema_version=1,
+        coverage={
+            "incident_id": str(_INCIDENT_ID),
+            "collection_id": str(UUID(int=20)),
+            "plan": {
+                "services": ["payments-api"],
+                "start": "2026-11-16T08:45:00+00:00",
+                "end": "2026-11-16T09:00:00+00:00",
+                "limit_per_service": 100,
+            },
+            "service_results": [
+                {
+                    "service_name": "payments-api",
+                    "collected_at": _COLLECTED_AT.isoformat(),
+                    "entry_count": 0,
+                    "limit_reached": False,
+                }
+            ],
+        },
+        evidence_ids=[],
+    )
+
+    assert state["evidence"] == []
+    assert state["log_collection"]["evidence_ids"] == []
+    assert json.loads(json.dumps(state, allow_nan=False)) == state

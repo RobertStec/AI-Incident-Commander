@@ -79,6 +79,18 @@ services:
       - mcp_internal
       - identity_ingress
 
+  incident-workflow-e2e:
+    extends:
+      service: observability-client-e2e
+
+    environment:
+      LANGSMITH_TRACING: "false"
+
+    networks:
+      - mcp_internal
+      - identity_ingress
+      - checkpoint_db
+
 networks:
   mcp_internal:
     external: true
@@ -91,3 +103,7 @@ networks:
   identity_ingress:
     external: true
     name: ai-incident-commander_identity_ingress
+
+  checkpoint_db:
+    external: true
+    name: ai-incident-commander_default

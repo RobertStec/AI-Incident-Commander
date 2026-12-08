@@ -16,10 +16,17 @@ from typing import Any
 
 import httpx
 
-MAX_QUERY_WINDOW = timedelta(hours=1)
-MAX_QUERY_ENTRIES = 100
+from ai_incident_commander.application.observability_mcp_contract import (
+    MAX_LOG_LINE_LENGTH as MAX_LOG_LINE_LENGTH,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    MAX_LOG_QUERY_ENTRIES,
+    MAX_LOG_QUERY_WINDOW,
+)
+
+MAX_QUERY_WINDOW = MAX_LOG_QUERY_WINDOW
+MAX_QUERY_ENTRIES = MAX_LOG_QUERY_ENTRIES
 MAX_RESPONSE_BYTES = 1_000_000
-MAX_LOG_LINE_LENGTH = 8192
 MAX_STREAM_LABELS = 32
 
 
@@ -91,7 +98,7 @@ def _validate_window(start: datetime, end: datetime, limit: int) -> tuple[int, i
     if not start < end or end - start > MAX_QUERY_WINDOW:
         raise ValueError("Loki query window must be positive and at most one hour.")
     if type(limit) is not int or not 1 <= limit <= MAX_QUERY_ENTRIES:
-        raise ValueError("Loki query limit must be an integer between 1 and 100.")
+        raise ValueError(f"Loki query limit must be an integer between 1 and {MAX_QUERY_ENTRIES}.")
     return _unix_ns(start), _unix_ns(end)
 
 
@@ -196,7 +203,7 @@ class LokiReadClient:
         scope: LokiLogScope,
         start: datetime,
         end: datetime,
-        limit: int = 100,
+        limit: int = MAX_QUERY_ENTRIES,
     ) -> LokiLogBatch:
         """Fetch logs from Loki without accepting raw LogQL or user-provided URLs."""
         start_ns, end_ns = _validate_window(start, end, limit)

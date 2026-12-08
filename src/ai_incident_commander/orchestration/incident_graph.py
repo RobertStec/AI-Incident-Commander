@@ -14,6 +14,8 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import RetryPolicy, interrupt
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from ai_incident_commander.application.log_collection_result import LogEvidenceCollector
+from ai_incident_commander.application.log_query_policy import LogQueryPolicy
 from ai_incident_commander.orchestration.incident_state import (
     AnalysisReviewOutcome,
     AnalysisReviewSnapshot,
@@ -27,16 +29,20 @@ from ai_incident_commander.orchestration.investigator_graph import (
     CollectorNode as CollectorNode,
 )
 from ai_incident_commander.orchestration.investigator_graph import (
-    EvidenceCollector,
-    InvestigationPlanner,
-    baseline_investigation_planner,
-    build_investigator_graph,
+    EvidenceCollector as EvidenceCollector,
 )
 from ai_incident_commander.orchestration.investigator_graph import (
     EvidenceIncidentMismatchError as EvidenceIncidentMismatchError,
 )
 from ai_incident_commander.orchestration.investigator_graph import (
+    InvestigationPlanner as InvestigationPlanner,
+)
+from ai_incident_commander.orchestration.investigator_graph import (
     TransientEvidenceCollectionError as TransientEvidenceCollectionError,
+)
+from ai_incident_commander.orchestration.investigator_graph import (
+    baseline_investigation_planner,
+    build_investigator_graph,
 )
 
 type IncidentGraph = CompiledStateGraph[IncidentState, None, IncidentState, IncidentState]
@@ -82,8 +88,10 @@ class IncidentStateUpdate(TypedDict, total=False):
 
 def build_incident_graph(
     *,
-    collect_logs: EvidenceCollector,
+    collect_logs: EvidenceCollector | None = None,
     collect_metrics: EvidenceCollector,
+    collect_log_result: LogEvidenceCollector | None = None,
+    log_query_policy: LogQueryPolicy | None = None,
     investigation_planner: InvestigationPlanner = baseline_investigation_planner,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     enable_analysis_review: bool = False,
@@ -99,8 +107,11 @@ def build_incident_graph(
     Invocations using a saver must supply a unique run-specific thread_id.
     HITL is opt-in, requires a checkpointer, and must retain the same topology
     when the interrupted thread is later resumed. It is not remediation approval.
-    The optional collector retry policy is passed to the read-only Investigator
-    nodes; the coordinator, planner, and review are never retried automatically.
+    Supply exactly one log collector. Structured logs require the same trusted
+    query policy used by the adapter. The Investigator owns validation and its
+    dedicated structured-log retry policy. The optional caller retry policy
+    applies only to legacy logs and metrics; the coordinator, planner, and review
+    are never retried automatically.
     """
     if enable_analysis_review and checkpointer is None:
         raise ValueError("Analysis review requires a checkpointer.")
@@ -132,6 +143,8 @@ def build_incident_graph(
     investigator = build_investigator_graph(
         collect_logs=collect_logs,
         collect_metrics=collect_metrics,
+        collect_log_result=collect_log_result,
+        log_query_policy=log_query_policy,
         investigation_planner=investigation_planner,
         collector_retry_policy=collector_retry_policy,
     )

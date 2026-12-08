@@ -19,10 +19,33 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.types import INVALID_PARAMS, ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
+from ai_incident_commander.application.observability_mcp_contract import (
+    MAX_LOG_LINE_LENGTH as MAX_LOG_LINE_LENGTH,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    MAX_LOG_QUERY_ENTRIES as MAX_LOG_QUERY_ENTRIES,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    OBS_ACCESS_DENIED as OBS_ACCESS_DENIED,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    OBS_BACKEND_REJECTED as OBS_BACKEND_REJECTED,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    OBS_BACKEND_TRANSIENT as OBS_BACKEND_TRANSIENT,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    OBS_INVALID_BACKEND_RESPONSE as OBS_INVALID_BACKEND_RESPONSE,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    LogsSearchResult as LogsSearchResult,
+)
+from ai_incident_commander.application.observability_mcp_contract import (
+    SanitizedLogEntry as SanitizedLogEntry,
+)
 from ai_incident_commander.infrastructure.loki_client import (
-    MAX_LOG_LINE_LENGTH,
     LokiLogScope,
     LokiQueryError,
     LokiReadClient,
@@ -31,11 +54,6 @@ from ai_incident_commander.infrastructure.loki_client import (
 )
 
 READ_LOGS_SCOPE = "observability:logs:read"
-# Application-specific JSON-RPC server error codes: machine-readable, not string parsing.
-OBS_ACCESS_DENIED = -32070
-OBS_BACKEND_TRANSIENT = -32071
-OBS_BACKEND_REJECTED = -32072
-OBS_INVALID_BACKEND_RESPONSE = -32073
 
 
 type LogLineRedactor = Callable[[str], str]
@@ -96,25 +114,6 @@ class AuthorizedLokiScopes:
         return authorized[service]
 
 
-class SanitizedLogEntry(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    timestamp_ns: int
-    line: str
-
-
-class LogsSearchResult(BaseModel):
-    """Only redacted log content; never tenant IDs or untrusted stream labels."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    service_name: str
-    start: datetime
-    end: datetime
-    entries: list[SanitizedLogEntry]
-    limit_reached: bool
-
-
 def create_observability_mcp_server(
     *,
     loki_client: LokiReadClient,
@@ -155,7 +154,7 @@ def create_observability_mcp_server(
         service_name: str,
         start: datetime,
         end: datetime,
-        limit: Annotated[int, Field(ge=1, le=100)] = 100,
+        limit: Annotated[int, Field(ge=1, le=MAX_LOG_QUERY_ENTRIES)] = MAX_LOG_QUERY_ENTRIES,
     ) -> LogsSearchResult:
         """Read bounded, redacted Loki logs for a service authorized to this caller.
 

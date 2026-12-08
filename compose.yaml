@@ -3,25 +3,71 @@ name: ai-incident-commander
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     restart: unless-stopped
+
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/postgres/tls/current/server.crt
+      - -c
+      - ssl_key_file=/run/postgres/tls/current/server.key
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - hba_file=/etc/postgresql/security/pg_hba.conf
 
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_cluster_admin_password
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+
+    secrets:
+      - postgres_cluster_admin_password
 
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./deploy/postgres/init/001_enable_pgvector.sql:/docker-entrypoint-initdb.d/001_enable_pgvector.sql:ro
+
+      - type: bind
+        source: ./deploy/postgres/init/001_enable_pgvector.sql
+        target: /docker-entrypoint-initdb.d/001_enable_pgvector.sql
+        read_only: true
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: ${AIC_POSTGRES_TLS_RUNTIME_DIR:?AIC_POSTGRES_TLS_RUNTIME_DIR is required}
+        target: /run/postgres/tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: ./deploy/postgres/security/pg_hba.conf
+        target: /etc/postgresql/security/pg_hba.conf
+        read_only: true
+        bind:
+          create_host_path: false
 
     healthcheck:
       test:
         - CMD-SHELL
-        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+        - >-
+          PGSSLMODE=require PGGSSENCMODE=disable
+          pg_isready
+          -h 127.0.0.1
+          -p 5432
+          -U "$$POSTGRES_USER"
+          -d "$$POSTGRES_DB"
       interval: 10s
       timeout: 5s
       retries: 5
@@ -29,3 +75,7 @@ services:
 
 volumes:
   postgres_data:
+
+secrets:
+  postgres_cluster_admin_password:
+    file: ${AIC_POSTGRES_CLUSTER_ADMIN_PASSWORD_FILE:?AIC_POSTGRES_CLUSTER_ADMIN_PASSWORD_FILE is required}
